@@ -1,0 +1,57 @@
+# atlas-gen -> Gitea's PyPI registry on every main push, so the infra repo's CI can `uvx atlas-gen`.
+# This is MarioGLealP/clockmost-atlas's publish-generator job, moved here with the repo (cm-4y5b).
+# A workflow file of its own on purpose: ci.yaml is copier-managed (Meru/nuwa-base) and says to
+# change the template instead - a per-app publish job can't live there. The nuwa-base `pkgs`
+# flavor can absorb it into the template later.
+name: publish-generator
+on:
+  push:
+    branches: [main]
+    paths-ignore: [deploy/**] # meru-release's digest bumps publish nothing, same as ci.yaml
+  pull_request: # registers and parses this workflow on every PR; the job below is main-only
+
+jobs:
+  publish-generator:
+    # Publish only from main pushes, only when the repo's own checks pass - the old job's
+    # `if: github.ref == 'refs/heads/main' && github.event_name == 'push'` + `needs: [python, frontend]`.
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: sindri-check # python 3.15 + uv + git (see the runner's labels)
+    env:
+      HOME: /tmp
+      UV_CACHE_DIR: /tmp/uv-cache
+      UV_PYTHON_DOWNLOADS: never # the image's python only
+    steps:
+      - name: checkout
+        run: |
+          git config --global --add safe.directory "$PWD" # the workspace volume isn't owned by the job's user
+          git init --quiet .
+          git remote add origin "https://sindri:${{ gitea.token }}@git.clockmost.com/${{ gitea.repository }}.git"
+          git fetch --quiet --depth 1 origin "${{ gitea.ref }}"
+          git checkout --quiet -B work FETCH_HEAD
+
+      - name: checks
+        run: |
+          uv sync --frozen --all-packages
+          scripts/check.sh
+
+      - name: build + publish (version 0.2.<run number>)
+        # 0.2.<run number>, not the old 0.1.<run number>: the registry already carries 0.1.x up to
+        # 0.1.26 from the old repo, run numbers here start low, and `uvx atlas-gen` resolves the
+        # highest version - 0.2.x stays above the old line, so new publishes win and never
+        # collide with an already-uploaded filename. `github.run_number` is what the old job used.
+        # No `cp -r schemas` any more: the hatch sdist force-include ships schemas/ inside the
+        # package (packages/generator/pyproject.toml) - verified, the wheel carries atlas_gen/schemas/.
+        env:
+          # REGISTRY_TOKEN: benylin/MarioGLealP's Gitea token with write:package on marioglealp's
+          # packages - the same secret the old repo published with. It must be added to this repo
+          # (or the Meru org) before the first publish; without it the job fails at `uv publish`.
+          UV_PUBLISH_USERNAME: benylin
+          UV_PUBLISH_PASSWORD: ${{ secrets.REGISTRY_TOKEN }}
+        run: |
+          uv version --package atlas-gen "0.2.${{ github.run_number }}"
+          uv build --package atlas-gen --out-dir dist
+          ./scripts/secret-scan.sh dist
+          # The same registry as before, deliberately: infra's atlas.yml resolves
+          # --index https://git.clockmost.com/api/packages/marioglealp/pypi/simple. Moving the
+          # namespace to meru/pypi is a paired clockmost-infra change, not part of this move.
+          uv publish --publish-url https://git.clockmost.com/api/packages/marioglealp/pypi dist/*
